@@ -134,19 +134,32 @@ successful match untouched and displays an explanation. Positive gain can requir
 extra output headroom.
 
 - **Match ON/OFF** disables compensation while preserving its learned value.
-- **A: Original / B: Processed** compares the untouched input with the processed
+- **Listen: Original / Listen: Processed** compares the untouched input with the processed
   path (including matching when enabled). A short crossfade prevents switching
-  clicks. The engine continues running in A so switching back is consistent.
+  clicks. The engine continues running while you listen to the original.
 - **Reset Match** immediately clears only the learned adjustment and cancels
-  learning. Compress, Output, Mix, Match ON/OFF and A/B remain as set.
+  learning. Compress, Output, Mix, Match ON/OFF and Original/Processed remain as set.
 
-Use the internal A/B for comparisons; DAW bypass behavior depends on the host.
-Learning is suspended while the host bypasses processing. New controls are appended
-to the original parameter list, and old sessions default to no learned adjustment.
-The loudness test suite compares measurements to independent libebur128 results
-at 44.1/48/96/192 kHz. Wrapper checks cover a known -6.02 dB match, visible readout,
-session recall, exact dry A/B, reset isolation and an unchanged engine signal when
-matching is not learned.
+Learning pauses during host bypass. The loudness tests compare measurements
+against libebur128 at 44.1, 48, 96, and 192 kHz. Older projects open with their
+existing settings and empty comparison slots.
+
+## Settings A/B and blind comparison
+
+Dial in one sound, learn its LUFS match if desired, then click **Save A**.
+Set up the second sound and click **Save B**. Click **A** or **B** to recall that
+snapshot immediately, including its learned gain, measured LUFS, Match
+ON/OFF, and Original/Processed setting. Edits affect the current sound.
+Click **Save A** or **Save B** again to replace that snapshot.
+
+Once both slots are saved, click **Blind Compare**. The editor hides all
+settings and meters and randomly picks A or B with equal odds. **Next Blind
+Compare** makes a fresh, independent draw, so the same slot can play twice in
+a row. **Reveal** restores the interface with the last choice still applied
+and its slot highlighted.
+
+The DAW project saves both snapshots and the current sound. Blind mode is
+temporary and reopens in the normal view when the project is loaded.
 
 ## Interface size
 

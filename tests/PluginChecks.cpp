@@ -1,6 +1,137 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <iostream>
 #include "../Source/ButterEngine.h"
+namespace {
+bool comparisonChecks() {
+    std::unique_ptr<juce::AudioProcessor> processor(createPluginFilter());
+    processor->prepareToPlay(48000,512);
+    std::unique_ptr<juce::AudioProcessorEditor> editor(processor->createEditor());
+    auto button=[&](const char* id) -> juce::Button* {
+        return dynamic_cast<juce::Button*>(editor->getChildComponent(0)->findChildWithID(id));
+    };
+    auto click=[&](const char* id) { button(id)->onClick(); };
+    auto snapshot=[&] {
+        juce::MemoryBlock bytes;
+        processor->getStateInformation(bytes);
+        return juce::AudioProcessor::getXmlFromBinary(bytes.getData(),static_cast<int>(bytes.getSize()));
+    };
+    auto& params=processor->getParameters();
+    juce::AudioBuffer<float> audio(2,512);
+    juce::MidiBuffer midi;
+    auto feed=[&](int blocks) {
+        for(int block=0;block<blocks;++block) {
+            for(int i=0;i<512;++i) {
+                const auto sample=.16f*std::sin(static_cast<float>(block*512+i)*.13f);
+                audio.setSample(0,i,sample);
+                audio.setSample(1,i,.6f*sample);
+            }
+            processor->processBlock(audio,midi);
+        }
+    };
+    auto learn=[&] {
+        click("learnMatch");
+        feed(340);
+        click("learnMatch");
+        feed(4);
+    };
+    if(!button("blindCompare") || button("blindCompare")->isEnabled()) return false;
+    params[1]->setValueNotifyingHost(1.f); // Native output 2x.
+    learn();
+    click("saveA");
+    if(button("blindCompare")->isEnabled()) return false;
+    params[1]->setValueNotifyingHost(.25f); // Native output 0.5x.
+    learn();
+    click("saveB");
+    if(!button("blindCompare")->isEnabled()) return false;
+    auto check=[&](int slot) {
+        const auto xml=snapshot();
+        const auto gain=slot==0?-6.0206:6.0206;
+        return xml && xml->getBoolAttribute("hasMatch")
+            && std::abs(xml->getDoubleAttribute("matchDb")-gain)<.03
+            && std::abs(params[1]->getValue()-(slot==0?1.f:.25f))<.00001
+            && xml->getIntAttribute("lastComparison")==slot;
+    };
+    if(!check(1)) return false;
+    click("recallA");
+    if(!check(0)) return false;
+    // Confirm each recalled trim actually reaches the audio path.
+    auto matchedAudio=[&] {
+        feed(1);
+        for(int i=0;i<512;++i) {
+            const auto expected=.16f*std::sin(static_cast<float>(i)*.13f);
+            if(std::abs(audio.getSample(0,i)-expected)>2e-6f) return false;
+        }
+        return true;
+    };
+    if(!matchedAudio()) return false;
+    click("recallB");
+    if(!check(1) || !matchedAudio()) return false;
+
+    // An unsaved tweak is discarded on recall, leaving the saved copy intact.
+    params[1]->setValueNotifyingHost(.6f);
+    click("recallB");
+    if(!check(1)) return false;
+    click("blindCompare");
+    auto visibleBlindOnly=[&] {
+        for(auto* child:editor->getChildComponent(0)->getChildren()) {
+            const auto id=child->getComponentID();
+            if(child->isVisible()!=(id=="nextBlindCompare" || id=="reveal")) return false;
+        }
+        return true;
+    };
+    if(!visibleBlindOnly()) return false;
+    const auto first=snapshot()->getIntAttribute("lastComparison");
+    if(first<0 || first>1 || !check(first)) return false;
+    editor.reset();
+    editor.reset(processor->createEditor());
+    if(!visibleBlindOnly()) return false;
+    int last=first;
+    for(int trial=0;trial<8;++trial) {
+        click("nextBlindCompare");
+        last=snapshot()->getIntAttribute("lastComparison");
+        if(!visibleBlindOnly() || last<0 || last>1 || !check(last)) return false;
+    }
+    juce::Image blindImage(juce::Image::ARGB,editor->getWidth(),editor->getHeight(),true);
+    juce::Graphics blindGraphics(blindImage); editor->paintEntireComponent(blindGraphics,true);
+    if(blindImage.getPixelAt(20,20)!=blindImage.getPixelAt(450,240)) return false;
+    auto blindTarget=juce::File::getCurrentWorkingDirectory().getChildFile("ui-blind-compare.png");
+    if(auto out=blindTarget.createOutputStream()) {
+        out->setPosition(0); out->truncate();
+        if(!juce::PNGImageFormat().writeImageToStream(blindImage,*out)) return false;
+    } else return false;
+    click("reveal");
+    if(!button("blindCompare")->isVisible() || button("nextBlindCompare")->isVisible()
+       || !button(last==0?"recallA":"recallB")->getToggleState() || !check(last)) return false;
+
+    juce::MemoryBlock state;
+    processor->getStateInformation(state);
+    editor.reset();
+    processor.reset(createPluginFilter());
+    processor->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+    editor.reset(processor->createEditor());
+    if(!button("blindCompare")->isVisible() || !button("blindCompare")->isEnabled()) return false;
+    click("recallA");
+    auto restored=snapshot();
+    if(std::abs(restored->getDoubleAttribute("matchDb")+6.0206)>.03) return false;
+    click("recallB");
+    restored=snapshot();
+    if(std::abs(restored->getDoubleAttribute("matchDb")-6.0206)>=.03) return false;
+
+    const std::array<float,5> editedValues{.3f,.6f,.2f,0.f,1.f};
+    for(size_t i=0;i<editedValues.size();++i)
+        processor->getParameters()[static_cast<int>(i)]->setValueNotifyingHost(editedValues[i]);
+    click("resetMatch");
+    click("saveA");
+    click("recallB");
+    if(!snapshot()->getBoolAttribute("hasMatch")) return false;
+    click("recallA");
+    if(snapshot()->getBoolAttribute("hasMatch")) return false;
+    for(size_t i=0;i<editedValues.size();++i)
+        if(std::abs(processor->getParameters()[static_cast<int>(i)]->getValue()-editedValues[i])>.00001) return false;
+    return true;
+}
+}
+
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
     std::unique_ptr<juce::AudioProcessor> p(createPluginFilter());
@@ -183,5 +314,9 @@ int main() {
     std::unique_ptr<juce::AudioProcessorEditor> legacyEditor(restored->createEditor());
     if(legacyEditor->getWidth()!=840 || legacyEditor->getHeight()!=810) return 34;
     editor.reset(); p->releaseResources();
-    std::cout<<"Parameter state round-trip, stereo processing, and editor render passed\n";
+    if(!comparisonChecks()) {
+        std::cerr<<"A/B settings, separate LUFS, or blind comparison check failed\n";
+        return 36;
+    }
+    std::cout<<"Parameter state round-trip, stereo processing, editor render and blind comparison passed\n";
 }

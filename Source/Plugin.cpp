@@ -2,6 +2,47 @@
 #include "ButterEngine.h"
 #include "LoudnessMatch.h"
 #include <atomic>
+#include <optional>
+
+namespace {
+constexpr std::array<const char*,5> soundParameterIds{"compress","output","mix","matchEnabled","original"};
+
+struct ComparisonSetting {
+    std::array<float,soundParameterIds.size()> values{};
+    float gain{}, inputLufs{}, outputLufs{};
+    bool learned{};
+
+    juce::ValueTree toState(const juce::Identifier& type) const {
+        juce::ValueTree tree(type);
+        for(size_t i=0;i<values.size();++i) tree.setProperty(soundParameterIds[i],values[i],nullptr);
+        tree.setProperty("matchDb",gain,nullptr);
+        tree.setProperty("hasMatch",learned,nullptr);
+        tree.setProperty("learnedInput",inputLufs,nullptr);
+        tree.setProperty("learnedOutput",outputLufs,nullptr);
+        return tree;
+    }
+
+    static std::optional<ComparisonSetting> fromState(const juce::ValueTree& tree) {
+        if(!tree.isValid()) return std::nullopt;
+        ComparisonSetting setting;
+        for(size_t i=0;i<setting.values.size();++i) {
+            if(!tree.hasProperty(soundParameterIds[i])) return std::nullopt;
+            const auto v=static_cast<float>(tree[soundParameterIds[i]]);
+            if(!std::isfinite(v) || v<0 || v>1) return std::nullopt;
+            setting.values[i]=v;
+        }
+        const auto db=static_cast<float>(tree.getProperty("matchDb",0.f));
+        setting.gain=std::isfinite(db)?juce::jlimit(-24.f,24.f,db):0.f;
+        setting.learned=std::isfinite(db)&&static_cast<bool>(tree.getProperty("hasMatch",false));
+        const auto in=static_cast<float>(tree.getProperty("learnedInput",0.f));
+        const auto out=static_cast<float>(tree.getProperty("learnedOutput",0.f));
+        setting.inputLufs=std::isfinite(in)?in:0.f;
+        setting.outputLufs=std::isfinite(out)?out:0.f;
+        return setting;
+    }
+};
+constexpr const char* slotTypes[]{"ComparisonA","ComparisonB"};
+}
 
 class ButterProcessor final : public juce::AudioProcessor, private juce::Timer {
 public:
@@ -60,6 +101,12 @@ public:
                           state.getRawParameterValue("output")->load() * .5f,
                           state.getRawParameterValue("mix")->load());
         handleCommand();
+        if(comparisonChanged.exchange(false)) {
+            // The new compensation belongs to the new settings from their first
+            // sample. Ramping it independently would briefly audition the old gain.
+            gainSmooth.setCurrentAndTargetValue(targetGain());
+            blendSmooth.setCurrentAndTargetValue(state.getRawParameterValue("original")->load()>.5f?0.:1.);
+        }
         // Small stack buffers keep the original input available without audio-thread allocations.
         // Both measurements precede the compensation stage; no gain feeds back into ButterComp2.
         std::array<T,256> dryL{},dryR{};
@@ -115,18 +162,99 @@ public:
     void changeProgramName(int,const juce::String&) override {}
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
+    void resetLearnedMatch() {
+        {
+            const juce::ScopedLock lock(getCallbackLock());
+            hasMatch=false; matchDb=0; learnedInput=0; learnedOutput=0;
+            learning=false; progress=0; learnResult=0; command=3;
+        }
+        matchRevision.fetch_add(1);
+    }
+
+    void saveComparison(int slot) {
+        {
+            const juce::ScopedLock lock(getCallbackLock());
+            ComparisonSetting setting;
+            for(size_t i=0;i<setting.values.size();++i)
+                setting.values[i]=state.getParameter(soundParameterIds[i])->getValue();
+            setting.gain=matchDb.load();
+            setting.learned=hasMatch.load();
+            setting.inputLufs=learnedInput.load();
+            setting.outputLufs=learnedOutput.load();
+            comparisons[static_cast<size_t>(slot)]=setting;
+            savedComparisons.fetch_or(1u << slot);
+            lastComparison=slot;
+        }
+        markComparisonChanged();
+    }
+
+    void recallComparison(int slot) {
+        {
+            // The VST3 wrapper holds this lock while processing a block. Recall all
+            // parameters and the learned gain together between blocks.
+            const juce::ScopedLock lock(getCallbackLock());
+            const auto setting=comparisons[static_cast<size_t>(slot)];
+            if(!setting) return;
+            command=4;
+            learning=false; progress=0; learnResult=0;
+            matchDb=setting->gain; hasMatch=setting->learned;
+            learnedInput=setting->inputLufs; learnedOutput=setting->outputLufs;
+            for(size_t i=0;i<setting->values.size();++i)
+                state.getParameter(soundParameterIds[i])->setValueNotifyingHost(setting->values[i]);
+            comparisonChanged=true;
+            lastComparison=slot;
+        }
+        markComparisonChanged();
+    }
+
+    bool hasComparison(int slot) const {
+        return (savedComparisons.load() & (1u << slot)) != 0;
+    }
+
+    int selectedComparison() const { return lastComparison.load(); }
+    bool isBlind() const { return blind.load(); }
+
+    void startBlind() {
+        if(!hasComparison(0) || !hasComparison(1)) return;
+        blind=true;
+        nextBlind();
+    }
+
+    void nextBlind() {
+        if(isBlind()) recallComparison(random.nextInt(2));
+    }
+
+    void revealComparison() { blind=false; }
+
     void getStateInformation(juce::MemoryBlock& dst) override {
-        auto saved=state.copyState();
-        saved.setProperty("uiSize",uiSize.load(),nullptr);
-        saved.setProperty("matchDb",matchDb.load(),nullptr);
-        saved.setProperty("hasMatch",hasMatch.load(),nullptr);
-        saved.setProperty("learnedInput",learnedInput.load(),nullptr);
-        saved.setProperty("learnedOutput",learnedOutput.load(),nullptr);
+        juce::ValueTree saved;
+        {
+            const juce::ScopedLock lock(getCallbackLock());
+            saved=state.copyState();
+            for(size_t i=0;i<comparisons.size();++i)
+                if(comparisons[i]) saved.appendChild(comparisons[i]->toState(slotTypes[i]),nullptr);
+            saved.setProperty("lastComparison",lastComparison.load(),nullptr);
+            saved.setProperty("uiSize",uiSize.load(),nullptr);
+            saved.setProperty("matchDb",matchDb.load(),nullptr);
+            saved.setProperty("hasMatch",hasMatch.load(),nullptr);
+            saved.setProperty("learnedInput",learnedInput.load(),nullptr);
+            saved.setProperty("learnedOutput",learnedOutput.load(),nullptr);
+        }
         if(auto xml=saved.createXml()) copyXmlToBinary(*xml,dst);
     }
     void setStateInformation(const void* data,int size) override {
         if(auto xml=getXmlFromBinary(data,size); xml && xml->hasTagName(state.state.getType())) {
             auto restored=juce::ValueTree::fromXml(*xml);
+            const juce::ScopedLock lock(getCallbackLock());
+            for(size_t i=0;i<comparisons.size();++i) {
+                const auto child=restored.getChildWithName(slotTypes[i]);
+                comparisons[i]=ComparisonSetting::fromState(child);
+                if(child.isValid()) restored.removeChild(child,nullptr);
+            }
+            savedComparisons=(comparisons[0]?1u:0u) | (comparisons[1]?2u:0u);
+            const auto slot=static_cast<int>(restored.getProperty("lastComparison",-1));
+            lastComparison=slot>=0 && slot<2 && comparisons[static_cast<size_t>(slot)]?slot:-1;
+            blind=false; comparisonChanged=false;
             uiSize=juce::jlimit(1,3,static_cast<int>(restored.getProperty("uiSize",2)));
             const auto db=static_cast<float>(restored.getProperty("matchDb",0.f));
             matchDb=std::isfinite(db)?juce::jlimit(-24.f,24.f,db):0.f;
@@ -154,6 +282,16 @@ public:
     std::atomic<uint32_t> matchRevision{0};
     std::atomic<int> uiSize{2};
 private:
+    void markComparisonChanged() {
+        updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
+    }
+
+    std::array<std::optional<ComparisonSetting>,2> comparisons;
+    std::atomic<int> lastComparison{-1};
+    std::atomic<unsigned> savedComparisons{0};
+    std::atomic<bool> blind{false},comparisonChanged{false};
+    juce::Random random;
+
     void timerCallback() override {
         // Mark custom learned state dirty on the message thread, even if the
         // editor closed during learning. Never call host listeners from process().
@@ -306,8 +444,8 @@ public:
         readout.setComponentID("matchReadout");
         learnButton.onClick=[this] { processor.command=processor.learning.load()?2:1; };
         resetButton.onClick=[this] {
-            processor.hasMatch=false; processor.matchDb=0; processor.learning=false;
-            processor.progress=0; processor.learnResult=0; processor.command=3; processor.matchRevision.fetch_add(1); refreshMatch();
+            processor.resetLearnedMatch();
+            refreshMatch();
         };
         enableButton.setClickingTogglesState(true); abButton.setClickingTogglesState(true);
         enableAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor.state,"matchEnabled",enableButton);
@@ -317,7 +455,7 @@ public:
         readout.setFont(juce::FontOptions(26.f).withStyle("Bold"));
         addAndMakeVisible(matchStatus); matchStatus.setColour(juce::Label::textColourId,style::cream);
         matchStatus.setFont(juce::FontOptions(11.f)); matchStatus.setJustificationType(juce::Justification::centred);
-        resetButton.setTooltip("Clear only the learned adjustment. Compress, Output, Mix and A/B remain unchanged.");
+        resetButton.setTooltip("Clear the current learned adjustment.");
         enableButton.setTooltip("Enable or disable the learned gain without losing it.");
         abButton.setTooltip("Compare the original input with the processed output. Short fades prevent switching clicks.");
         refreshMatch();
@@ -334,6 +472,29 @@ public:
             processor.updateHostDisplay(juce::AudioProcessor::ChangeDetails{}.withNonParameterStateChanged(true));
             if(sizeChanged) sizeChanged();
         };
+        for(auto* button : {&slotA,&slotB,&saveA,&saveB,&blindCompare,&nextBlind,&reveal}) {
+            addChildComponent(*button);
+            button->setColour(juce::TextButton::buttonColourId,style::ink.brighter(.15f));
+            button->setColour(juce::TextButton::buttonOnColourId,style::gold.darker(.15f));
+            button->setColour(juce::TextButton::textColourOffId,style::cream);
+            button->setColour(juce::TextButton::textColourOnId,style::ink);
+        }
+        slotA.setComponentID("recallA"); slotB.setComponentID("recallB");
+        saveA.setComponentID("saveA"); saveB.setComponentID("saveB");
+        blindCompare.setComponentID("blindCompare"); nextBlind.setComponentID("nextBlindCompare"); reveal.setComponentID("reveal");
+        slotA.setTooltip("Recall saved settings and LUFS compensation from slot A.");
+        slotB.setTooltip("Recall saved settings and LUFS compensation from slot B.");
+        saveA.setTooltip("Save the current settings and learned LUFS compensation to slot A.");
+        saveB.setTooltip("Save the current settings and learned LUFS compensation to slot B.");
+        blindCompare.setTooltip("Save both slots first. Then listen with the settings and meters hidden.");
+        const auto save=[this](int slot) { processor.saveComparison(slot); refreshComparison(); };
+        const auto recall=[this](int slot) { processor.recallComparison(slot); refreshComparison(); refreshMatch(); };
+        saveA.onClick=[save] { save(0); }; saveB.onClick=[save] { save(1); };
+        slotA.onClick=[recall] { recall(0); }; slotB.onClick=[recall] { recall(1); };
+        blindCompare.onClick=[this] { processor.startBlind(); refreshComparison(); };
+        nextBlind.onClick=[this] { processor.nextBlind(); };
+        reveal.onClick=[this] { processor.revealComparison(); refreshComparison(); refreshMatch(); };
+        refreshComparison();
         setSize(840,810);
         startTimerHz(30);
     }
@@ -349,9 +510,14 @@ public:
         learnButton.setBounds(44,652,148,34); resetButton.setBounds(204,652,126,34);
         enableButton.setBounds(44,698,148,32); abButton.setBounds(204,698,126,32);
         readout.setBounds(353,645,432,46); matchStatus.setBounds(345,694,448,48);
+        slotA.setBounds(44,739,44,28); saveA.setBounds(94,739,85,28);
+        slotB.setBounds(191,739,44,28); saveB.setBounds(241,739,85,28);
+        blindCompare.setBounds(634,739,163,28);
+        nextBlind.setBounds(253,386,208,38); reveal.setBounds(473,386,114,38);
     }
     void paint(juce::Graphics& g) override {
         using namespace style;
+        if(blindVisible) { g.fillAll(ink); return; }
         g.fillAll(cream);
         g.setColour(ink); g.setFont(juce::FontOptions(11.f));
         g.drawText("YODO AUDIO    /    AIRWINDOWS DSP",32,20,600,20,juce::Justification::left);
@@ -376,11 +542,28 @@ public:
         g.setColour(cream.withAlpha(.12f)); g.drawHorizontalLine(626,44,796);
         g.setColour(gold); g.setFont(juce::FontOptions(10.f));
         g.drawText("LUFS LEVEL MATCH",44,605,752,20,juce::Justification::centred);
+        g.drawText("SETTINGS COMPARISON",345,739,271,28,juce::Justification::centred);
         g.setColour(ink.withAlpha(.65f)); g.setFont(juce::FontOptions(11.f));
         g.drawText("ButterComp2 by Chris Johnson  /  Independent studio edition",32,781,700,22,juce::Justification::left);
         g.drawText("02",745,781,60,22,juce::Justification::right);
     }
 private:
+    void refreshComparison() {
+        const auto isBlind=processor.isBlind();
+        if(!visibilityReady || isBlind!=blindVisible) {
+            blindVisible=isBlind;
+            visibilityReady=true;
+            tooltip.hideTip();
+            for(auto* child:getChildren()) child->setVisible(isBlind==(child==&nextBlind || child==&reveal));
+            repaint();
+        }
+        slotA.setEnabled(processor.hasComparison(0));
+        slotB.setEnabled(processor.hasComparison(1));
+        blindCompare.setEnabled(processor.hasComparison(0) && processor.hasComparison(1));
+        slotA.setToggleState(processor.selectedComparison()==0,juce::dontSendNotification);
+        slotB.setToggleState(processor.selectedComparison()==1,juce::dontSendNotification);
+    }
+
     void refreshMatch() {
         const bool learned=processor.hasMatch.load(),active=processor.learning.load();
         const float db=processor.matchDb.load();
@@ -388,7 +571,7 @@ private:
         readout.setText(learned?"MATCH  "+trim:"MATCH  -- dB",juce::dontSendNotification);
         learnButton.setButtonText(active?"Finish Learning":"Learn Match");
         enableButton.setButtonText(enableButton.getToggleState()?"Match ON":"Match OFF");
-        abButton.setButtonText(abButton.getToggleState()?"A: Original":"B: Processed");
+        abButton.setButtonText(abButton.getToggleState()?"Listen: Original":"Listen: Processed");
         juce::String text;
         if(active) text="Learning: "+juce::String(processor.progress.load(),1)+" / 15 s of audio";
         else if(processor.learnResult.load()==static_cast<int>(LoudnessMatch::Result::tooShort)) text="Not enough audio. Play at least 3 seconds and retry.";
@@ -407,6 +590,8 @@ private:
             sizeChoice.setSelectedId(processor.uiSize.load(),juce::dontSendNotification);
             if(sizeChanged) sizeChanged();
         }
+        refreshComparison();
+        if(processor.isBlind()) return;
         refreshMatch();
         const auto sequence=processor.meterSequence.load(std::memory_order_relaxed);
         idleTicks=sequence==lastSequence?juce::jmin(idleTicks+1,16):0;
@@ -421,6 +606,9 @@ private:
     }
     juce::ComboBox sizeChoice;
     juce::TextButton learnButton{"Learn Match"},resetButton{"Reset Match"},enableButton{"Match ON"},abButton{"B: Processed"};
+    juce::TextButton slotA{"A"},slotB{"B"},saveA{"Save A"},saveB{"Save B"};
+    juce::TextButton blindCompare{"Blind Compare"},nextBlind{"Next Blind Compare"},reveal{"Reveal"};
+    bool visibilityReady=false,blindVisible=false;
     juce::Label readout,matchStatus;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> enableAttachment,abAttachment;
     ReductionMeter leftMeter{"LEFT"}, rightMeter{"RIGHT"};
