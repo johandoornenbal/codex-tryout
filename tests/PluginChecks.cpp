@@ -75,7 +75,7 @@ bool comparisonChecks() {
     auto visibleBlindOnly=[&] {
         for(auto* child:editor->getChildComponent(0)->getChildren()) {
             const auto id=child->getComponentID();
-            if(child->isVisible()!=(id=="nextBlindCompare" || id=="reveal")) return false;
+            if(child->isVisible()!=(id=="blindOne" || id=="blindTwo" || id=="reveal")) return false;
         }
         return true;
     };
@@ -85,11 +85,15 @@ bool comparisonChecks() {
     editor.reset();
     editor.reset(processor->createEditor());
     if(!visibleBlindOnly()) return false;
+    if(!button("blindOne")->getToggleState() || button("blindTwo")->getToggleState()) return false;
     int last=first;
-    for(int trial=0;trial<8;++trial) {
-        click("nextBlindCompare");
-        last=snapshot()->getIntAttribute("lastComparison");
-        if(!visibleBlindOnly() || last<0 || last>1 || !check(last)) return false;
+    for(const int choice:{0,1,1,0,1}) {
+        const auto active=choice==0?"blindOne":"blindTwo";
+        const auto inactive=choice==0?"blindTwo":"blindOne";
+        click(active);
+        last=first ^ choice;
+        if(!visibleBlindOnly() || !check(last)
+           || !button(active)->getToggleState() || button(inactive)->getToggleState()) return false;
     }
     juce::Image blindImage(juce::Image::ARGB,editor->getWidth(),editor->getHeight(),true);
     juce::Graphics blindGraphics(blindImage); editor->paintEntireComponent(blindGraphics,true);
@@ -100,7 +104,7 @@ bool comparisonChecks() {
         if(!juce::PNGImageFormat().writeImageToStream(blindImage,*out)) return false;
     } else return false;
     click("reveal");
-    if(!button("blindCompare")->isVisible() || button("nextBlindCompare")->isVisible()
+    if(!button("blindCompare")->isVisible() || button("blindOne")->isVisible() || button("blindTwo")->isVisible()
        || !button(last==0?"recallA":"recallB")->getToggleState() || !check(last)) return false;
 
     juce::MemoryBlock state;

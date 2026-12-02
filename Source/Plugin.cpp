@@ -216,13 +216,16 @@ public:
 
     void startBlind() {
         if(!hasComparison(0) || !hasComparison(1)) return;
+        blindFirstSlot=random.nextInt(2);
         blind=true;
-        nextBlind();
+        selectBlind(0);
     }
 
-    void nextBlind() {
-        if(isBlind()) recallComparison(random.nextInt(2));
+    void selectBlind(int choice) {
+        if(isBlind()) recallComparison(blindFirstSlot ^ choice);
     }
+
+    int selectedBlindChoice() const { return selectedComparison() ^ blindFirstSlot; }
 
     void revealComparison() { blind=false; }
 
@@ -291,6 +294,7 @@ private:
     std::atomic<unsigned> savedComparisons{0};
     std::atomic<bool> blind{false},comparisonChanged{false};
     juce::Random random;
+    int blindFirstSlot=0;
 
     void timerCallback() override {
         // Mark custom learned state dirty on the message thread, even if the
@@ -472,7 +476,7 @@ public:
             processor.updateHostDisplay(juce::AudioProcessor::ChangeDetails{}.withNonParameterStateChanged(true));
             if(sizeChanged) sizeChanged();
         };
-        for(auto* button : {&slotA,&slotB,&saveA,&saveB,&blindCompare,&nextBlind,&reveal}) {
+        for(auto* button : {&slotA,&slotB,&saveA,&saveB,&blindCompare,&blindOne,&blindTwo,&reveal}) {
             addChildComponent(*button);
             button->setColour(juce::TextButton::buttonColourId,style::ink.brighter(.15f));
             button->setColour(juce::TextButton::buttonOnColourId,style::gold.darker(.15f));
@@ -481,7 +485,7 @@ public:
         }
         slotA.setComponentID("recallA"); slotB.setComponentID("recallB");
         saveA.setComponentID("saveA"); saveB.setComponentID("saveB");
-        blindCompare.setComponentID("blindCompare"); nextBlind.setComponentID("nextBlindCompare"); reveal.setComponentID("reveal");
+        blindCompare.setComponentID("blindCompare"); blindOne.setComponentID("blindOne"); blindTwo.setComponentID("blindTwo"); reveal.setComponentID("reveal");
         slotA.setTooltip("Recall saved settings and LUFS compensation from slot A.");
         slotB.setTooltip("Recall saved settings and LUFS compensation from slot B.");
         saveA.setTooltip("Save the current settings and learned LUFS compensation to slot A.");
@@ -492,7 +496,8 @@ public:
         saveA.onClick=[save] { save(0); }; saveB.onClick=[save] { save(1); };
         slotA.onClick=[recall] { recall(0); }; slotB.onClick=[recall] { recall(1); };
         blindCompare.onClick=[this] { processor.startBlind(); refreshComparison(); };
-        nextBlind.onClick=[this] { processor.nextBlind(); };
+        blindOne.onClick=[this] { processor.selectBlind(0); refreshComparison(); };
+        blindTwo.onClick=[this] { processor.selectBlind(1); refreshComparison(); };
         reveal.onClick=[this] { processor.revealComparison(); refreshComparison(); refreshMatch(); };
         refreshComparison();
         setSize(840,810);
@@ -513,7 +518,7 @@ public:
         slotA.setBounds(44,739,44,28); saveA.setBounds(94,739,85,28);
         slotB.setBounds(191,739,44,28); saveB.setBounds(241,739,85,28);
         blindCompare.setBounds(634,739,163,28);
-        nextBlind.setBounds(253,386,208,38); reveal.setBounds(473,386,114,38);
+        blindOne.setBounds(269,386,82,38); blindTwo.setBounds(363,386,82,38); reveal.setBounds(457,386,114,38);
     }
     void paint(juce::Graphics& g) override {
         using namespace style;
@@ -554,8 +559,12 @@ private:
             blindVisible=isBlind;
             visibilityReady=true;
             tooltip.hideTip();
-            for(auto* child:getChildren()) child->setVisible(isBlind==(child==&nextBlind || child==&reveal));
+            for(auto* child:getChildren()) child->setVisible(isBlind==(child==&blindOne || child==&blindTwo || child==&reveal));
             repaint();
+        }
+        if(isBlind) {
+            blindOne.setToggleState(processor.selectedBlindChoice()==0,juce::dontSendNotification);
+            blindTwo.setToggleState(processor.selectedBlindChoice()==1,juce::dontSendNotification);
         }
         slotA.setEnabled(processor.hasComparison(0));
         slotB.setEnabled(processor.hasComparison(1));
@@ -607,7 +616,7 @@ private:
     juce::ComboBox sizeChoice;
     juce::TextButton learnButton{"Learn Match"},resetButton{"Reset Match"},enableButton{"Match ON"},abButton{"B: Processed"};
     juce::TextButton slotA{"A"},slotB{"B"},saveA{"Save A"},saveB{"Save B"};
-    juce::TextButton blindCompare{"Blind Compare"},nextBlind{"Next Blind Compare"},reveal{"Reveal"};
+    juce::TextButton blindCompare{"Blind Compare"},blindOne{"1"},blindTwo{"2"},reveal{"Reveal"};
     bool visibilityReady=false,blindVisible=false;
     juce::Label readout,matchStatus;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> enableAttachment,abAttachment;

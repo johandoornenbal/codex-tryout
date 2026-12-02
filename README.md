@@ -152,11 +152,12 @@ snapshot immediately, including its learned gain, measured LUFS, Match
 ON/OFF, and Original/Processed setting. Edits affect the current sound.
 Click **Save A** or **Save B** again to replace that snapshot.
 
-Once both slots are saved, click **Blind Compare**. The editor hides all
-settings and meters and randomly picks A or B with equal odds. **Next Blind
-Compare** makes a fresh, independent draw, so the same slot can play twice in
-a row. **Reveal** restores the interface with the last choice still applied
-and its slot highlighted.
+With both slots saved, **Blind Compare** randomly assigns A and B to buttons
+**1** and **2** with equal odds for either assignment, then activates **1**.
+The assignment stays fixed while you switch between the two numbered
+buttons. Only **1**, **2**, and **Reveal** are visible. **Reveal** restores
+the editor, highlights the active A/B slot, and keeps it playing. Each new
+blind session draws a fresh assignment.
 
 The DAW project saves both snapshots and the current sound. Blind mode is
 temporary and reopens in the normal view when the project is loaded.
